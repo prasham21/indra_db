@@ -8,7 +8,8 @@ from contextlib import closing
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
+SUPPORTED_SCHEMA_VERSIONS = {"2", SCHEMA_VERSION}
 ENV_PATH = "INDRA_DB_API_PROVENANCE_DB"
 RUNTIME_POLICY = "current-response-statement-source-publication-v1"
 
@@ -55,7 +56,7 @@ def publication_key(evidence):
 
 def check_serving_metadata(metadata):
     """Accept reconciled files or explicitly prepared request-time matching files."""
-    if metadata.get("schema_version") != SCHEMA_VERSION:
+    if metadata.get("schema_version") not in SUPPORTED_SCHEMA_VERSIONS:
         raise ValueError("Unsupported provenance annotation schema")
     status = metadata.get("validation_status")
     if status == "validated":

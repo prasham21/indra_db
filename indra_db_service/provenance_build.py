@@ -14,7 +14,9 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .provenance import RUNTIME_POLICY, SCHEMA_VERSION, connect_readonly, hash_integer, publication_key
+from .provenance import (RUNTIME_POLICY, SCHEMA_VERSION,
+                         SUPPORTED_SCHEMA_VERSIONS, connect_readonly,
+                         hash_integer, publication_key)
 
 
 def file_digest(path):
@@ -84,7 +86,7 @@ def checkpoint_rows(dataset, results, config):
 
 
 def build(rows, output, run_id, taxonomy_version, source_metadata=None):
-    """Build an unvalidated candidate. Conflicting duplicates are quarantined."""
+    """Keep the first annotation per statement, source and publication."""
     output = Path(output)
     if output.exists():
         raise ValueError("Output already exists; choose a new versioned path")
@@ -99,12 +101,14 @@ def build(rows, output, run_id, taxonomy_version, source_metadata=None):
                 CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
                 CREATE TABLE evidence_provenance(
                     statement_hash INTEGER NOT NULL, source_hash INTEGER NOT NULL,
+                    publication_key TEXT NOT NULL,
                     annotation TEXT NOT NULL,
-                    PRIMARY KEY(statement_hash,source_hash)) WITHOUT ROWID;
+                    PRIMARY KEY(statement_hash,source_hash,publication_key)) WITHOUT ROWID;
                 CREATE TABLE conflicts(
                     statement_hash INTEGER NOT NULL, source_hash INTEGER NOT NULL,
+                    publication_key TEXT NOT NULL,
                     annotation TEXT NOT NULL,
-                    PRIMARY KEY(statement_hash,source_hash,annotation)) WITHOUT ROWID;
+                    PRIMARY KEY(statement_hash,source_hash,publication_key,annotation)) WITHOUT ROWID;
             """)
             for sh, eh, annotation in rows:
                 counts["input_rows"] += 1
@@ -115,29 +119,27 @@ def build(rows, output, run_id, taxonomy_version, source_metadata=None):
                     continue
                 if not isinstance(annotation, dict) or not annotation.get("level_1"):
                     raise ValueError("Classification object missing level_1")
-                if not annotation.get("_publication_key"):
+                publication = annotation.get("_publication_key")
+                if not isinstance(publication, str) or not publication.strip():
                     counts["missing_publication"] += 1
                     continue
+                key = pair + (publication,)
                 payload = json.dumps(annotation, sort_keys=True, allow_nan=False)
-                conflict = db.execute(
-                    "SELECT 1 FROM conflicts WHERE statement_hash=? AND source_hash=?",
-                    pair).fetchone()
                 old = db.execute(
                     "SELECT annotation FROM evidence_provenance "
-                    "WHERE statement_hash=? AND source_hash=?", pair).fetchone()
-                if conflict or (old and old[0] != payload):
-                    if not conflict:
-                        counts["conflict_pairs"] += 1
-                    for item in ([old[0]] if old else []) + [payload]:
-                        db.execute("INSERT OR IGNORE INTO conflicts VALUES (?,?,?)",
-                                   pair + (item,))
-                    db.execute("DELETE FROM evidence_provenance "
-                               "WHERE statement_hash=? AND source_hash=?", pair)
-                elif old:
+                    "WHERE statement_hash=? AND source_hash=? AND publication_key=?",
+                    key).fetchone()
+                if old is None:
+                    db.execute("INSERT INTO evidence_provenance VALUES (?,?,?,?)",
+                               key + (payload,))
+                elif old[0] == payload:
                     counts["duplicates"] += 1
                 else:
-                    db.execute("INSERT INTO evidence_provenance VALUES (?,?,?)",
-                               pair + (payload,))
+                    db.execute("INSERT OR IGNORE INTO conflicts VALUES (?,?,?,?)",
+                               key + (payload,))
+            counts["conflict_pairs"] = db.execute("""
+                SELECT count(*) FROM (SELECT DISTINCT statement_hash, source_hash,
+                                      publication_key FROM conflicts)""").fetchone()[0]
             counts["candidate_pairs"] = db.execute(
                 "SELECT count(*) FROM evidence_provenance").fetchone()[0]
             metadata = dict(schema_version=SCHEMA_VERSION, run_id=run_id,
@@ -156,7 +158,7 @@ def build(rows, output, run_id, taxonomy_version, source_metadata=None):
 
 
 def prepare_runtime(candidate, output):
-    """Publish a conflict-free candidate copy for exact current-response lookup.
+    """Publish a candidate copy for exact current-response lookup.
 
     This audits the local file, NOT membership in a current INDRA snapshot.
     Obsolete pairs may remain stored but cannot introduce evidence into responses.
@@ -172,19 +174,22 @@ def prepare_runtime(candidate, output):
                 closing(sqlite3.connect(temporary)) as db:
             source.backup(db)
             metadata = dict(db.execute("SELECT key,value FROM metadata"))
-            if (metadata.get("schema_version") != SCHEMA_VERSION
+            schema_version = metadata.get("schema_version")
+            if (schema_version not in SUPPORTED_SCHEMA_VERSIONS
                     or metadata.get("validation_status") != "pending"):
                 raise ValueError("Runtime preparation requires an original pending candidate")
             if not metadata.get("run_id") or not metadata.get("taxonomy_version"):
                 raise ValueError("Missing annotation run identity")
             if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                 raise ValueError("Candidate integrity check failed")
-            if db.execute("""SELECT 1 FROM evidence_provenance a JOIN conflicts c
+            if schema_version == "2" and db.execute("""SELECT 1 FROM evidence_provenance a JOIN conflicts c
                     USING(statement_hash,source_hash) LIMIT 1""").fetchone():
                 raise ValueError("Conflicting pairs remain in the serving table")
             count = 0
-            for sh, eh, payload in db.execute(
-                    "SELECT statement_hash,source_hash,annotation FROM evidence_provenance"):
+            publication_column = _stored_publication(schema_version)
+            for sh, eh, publication, payload in db.execute(f"""
+                    SELECT statement_hash, source_hash, {publication_column}, annotation
+                    FROM evidence_provenance a"""):
                 hash_integer(sh)
                 hash_integer(eh)
                 annotation = json.loads(payload)
@@ -192,7 +197,8 @@ def prepare_runtime(candidate, output):
                         or annotation.get("level_1") not in
                         {"primary_data", "citation", "background", "other"}
                         or not isinstance(annotation.get("_publication_key"), str)
-                        or not annotation["_publication_key"].strip()):
+                        or not annotation["_publication_key"].strip()
+                        or annotation["_publication_key"] != publication):
                     raise ValueError("Invalid candidate annotation or publication")
                 count += 1
             report = {
@@ -264,6 +270,12 @@ def live_pairs(ro, statement_hashes):
                 continue
 
 
+def _stored_publication(schema_version):
+    if schema_version == "2":
+        return "json_extract(a.annotation,'$._publication_key')"
+    return "a.publication_key"
+
+
 def reconcile(candidate, output, snapshot, pair_fetcher):
     """Publish a filtered copy; retain the candidate and all conflict records."""
     output = Path(output)
@@ -277,11 +289,17 @@ def reconcile(candidate, output, snapshot, pair_fetcher):
                 closing(sqlite3.connect(temporary)) as db:
             source.backup(db)
             metadata = dict(db.execute("SELECT key,value FROM metadata"))
-            if metadata.get("schema_version") != SCHEMA_VERSION:
+            schema_version = metadata.get("schema_version")
+            if schema_version not in SUPPORTED_SCHEMA_VERSIONS:
                 raise ValueError("Unsupported candidate schema")
-            db.execute("""CREATE TABLE IF NOT EXISTS unmatched(
-                statement_hash INTEGER,source_hash INTEGER,annotation TEXT,
-                PRIMARY KEY(statement_hash,source_hash)) WITHOUT ROWID""")
+            identity_columns = "statement_hash,source_hash"
+            publication_column = ""
+            if schema_version != "2":
+                identity_columns += ",publication_key"
+                publication_column = "publication_key TEXT,"
+            db.execute(f"""CREATE TABLE IF NOT EXISTS unmatched(
+                statement_hash INTEGER,source_hash INTEGER,{publication_column}annotation TEXT,
+                PRIMARY KEY({identity_columns})) WITHOUT ROWID""")
             db.execute("CREATE TEMP TABLE matched(statement_hash INTEGER,source_hash INTEGER,"
                        "publication_key TEXT,PRIMARY KEY(statement_hash,source_hash,publication_key)) WITHOUT ROWID")
             cursor = source.execute(
@@ -292,20 +310,19 @@ def reconcile(candidate, output, snapshot, pair_fetcher):
                     break
                 db.executemany("INSERT OR IGNORE INTO matched VALUES (?,?,?)",
                                pair_fetcher([row[0] for row in batch]))
-            db.execute("""INSERT OR IGNORE INTO unmatched
-                SELECT a.* FROM evidence_provenance a WHERE NOT EXISTS
-                (SELECT 1 FROM matched m WHERE m.statement_hash=a.statement_hash
-                 AND m.source_hash=a.source_hash
-                 AND m.publication_key=json_extract(a.annotation,'$._publication_key'))""")
-            db.execute("""DELETE FROM evidence_provenance WHERE NOT EXISTS
-                (SELECT 1 FROM matched m
-                 WHERE m.statement_hash=evidence_provenance.statement_hash
-                 AND m.source_hash=evidence_provenance.source_hash
-                 AND m.publication_key=json_extract(evidence_provenance.annotation,'$._publication_key'))""")
+            publication = _stored_publication(schema_version)
+            unmatched = f"""NOT EXISTS (
+                SELECT 1 FROM matched m WHERE m.statement_hash=a.statement_hash
+                AND m.source_hash=a.source_hash AND m.publication_key={publication})"""
+            db.execute(f"""INSERT OR IGNORE INTO unmatched
+                SELECT a.* FROM evidence_provenance a WHERE {unmatched}""")
+            db.execute(f"DELETE FROM evidence_provenance AS a WHERE {unmatched}")
             report = {
                 "matched_pairs": db.execute("SELECT count(*) FROM evidence_provenance").fetchone()[0],
                 "unmatched_pairs": db.execute("SELECT count(*) FROM unmatched").fetchone()[0],
-                "conflicting_pairs": db.execute("SELECT count(*) FROM (SELECT DISTINCT statement_hash,source_hash FROM conflicts)").fetchone()[0],
+                "conflicting_pairs": db.execute(f"""
+                    SELECT count(*) FROM (SELECT DISTINCT {identity_columns} FROM conflicts)
+                    """).fetchone()[0],
             }
             metadata = dict(validation_status="validated", target_snapshot=snapshot,
                             validated_at=datetime.now(timezone.utc).isoformat(),
