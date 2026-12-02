@@ -85,6 +85,7 @@ def _spec():
              (S_BIG, 900110, 'citation', 'PMID:222'),       # conflict
              (S_BIG, 900111, 'primary_data', 'PMID:999'),   # mismatch
              (S_BIG, 900112, 'background', 'PMID:222'),
+             (S_BIG, 900112, 'citation', 'PMID:999'),       # another paper
              (S_BIG, 900113, 'primary_data', 'PMID:222'),
              (S_BIG, 900114, 'background', 'DOI:10.1000/xyz')]
     corr += [
@@ -152,7 +153,7 @@ def expected_rows(statements, prov, corr):
     from indra_db.client.readonly.evidence_ranking import priority_for
     prov_by_pair, corr_by_pair = {}, {}
     for sh, eh, label, pub in prov:
-        prov_by_pair.setdefault((sh, eh), set()).add((label, pub))
+        prov_by_pair.setdefault((sh, eh), {}).setdefault(pub, label)
     for c in corr:
         corr_by_pair.setdefault((c['statement_hash'], c['source_hash']),
                                 set()).add((c['verdict'],
@@ -165,11 +166,8 @@ def expected_rows(statements, prov, corr):
             p = prov_by_pair.get(pair)
             if not p:
                 p_status = 'absent'
-            elif len(p) > 1:
-                p_status = 'conflicting'
             else:
-                label, pub = next(iter(p))
-                p_status = label if pub == current else 'publication_mismatch'
+                p_status = p.get(current, 'publication_mismatch')
             c = corr_by_pair.get(pair)
             if not c:
                 c_status = 'absent'
@@ -239,7 +237,7 @@ class EvidenceRankingPostgresTest(unittest.TestCase):
         b.ensure_schema(cls.engine)
         cls.prov_report = b.import_run(
             cls.engine, 'synthetic-prov-run', 'provenance',
-            b.iter_provenance_sqlite(cls.serving), 'provenance-sqlite-v2',
+            b.iter_provenance_sqlite(cls.serving), 'provenance-sqlite-v3',
             source_sha256='fixture-prov', batch_size=7)
         cls.corr_report = b.import_run(
             cls.engine, 'synthetic-corr-run', 'correctness',
@@ -336,7 +334,7 @@ class EvidenceRankingPostgresTest(unittest.TestCase):
         for status in ('conflicting', 'verified_uncertain',
                        'unrecognized_verdict', 'absent'):
             self.assertIn(status, cov['by_correctness_status'])
-        for status in ('conflicting', 'publication_mismatch', 'absent'):
+        for status in ('publication_mismatch', 'absent'):
             self.assertIn(status, cov['by_provenance_status'])
 
     def test_correctness_uses_pair_identity_while_provenance_checks_paper(self):
@@ -364,7 +362,7 @@ class EvidenceRankingPostgresTest(unittest.TestCase):
 
     def test_import_reports_and_conflict_quarantine(self):
         self.assertEqual(self.prov_report['stored_by_status'].get(
-            'conflicting'), 2)
+            'conflicting', 0), 0)
         self.assertEqual(self.corr_report['stored_by_status'].get(
             'conflicting'), 2)
         again = self.b.import_run(

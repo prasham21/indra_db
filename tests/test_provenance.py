@@ -47,7 +47,7 @@ class ProvenanceTest(unittest.TestCase):
         before = candidate.read_bytes()
         report = prepare_runtime(candidate, serving)
         self.assertEqual(candidate.read_bytes(), before)
-        self.assertEqual(report["candidate_pairs"], 2)
+        self.assertEqual(report["candidate_pairs"], 3)
         self.assertFalse(report["full_snapshot_reconciled"])
         results = {"1": {"evidence": [
             {"source_hash": "2", "pmid": "123"},
@@ -61,7 +61,8 @@ class ProvenanceTest(unittest.TestCase):
         self.assertIn("provenance_classification", results["1"]["evidence"][0])
         self.assertTrue(all("provenance_classification" not in ev
                             for ev in results["1"]["evidence"][1:]))
-        self.assertNotIn("provenance_classification", results["3"]["evidence"][0])
+        self.assertEqual(results["3"]["evidence"][0]["provenance_classification"]["level_1"],
+                         "primary_data")
         self.assertNotIn("provenance_classification", results["8"]["evidence"][0])
         self.assertNotIn("9", results)
         with self.assertRaises(ValueError):
@@ -103,17 +104,22 @@ class ProvenanceTest(unittest.TestCase):
 
     def test_conflicts_never_last_write_wins(self):
         other = dict(self.annotation, level_1="citation")
-        _, serving, report, _ = self.publish([
+        candidate, serving, report, _ = self.publish([
             (1, 2, self.annotation), (1, 2, self.annotation),
             (1, 2, other), (1, 2, self.annotation), (2, 3, self.annotation)],
             [(1, 2), (2, 3)])
         self.assertEqual(report["conflict_pairs"], 1)
-        self.assertEqual(report["duplicates"], 1)
+        self.assertEqual(report["duplicates"], 2)
         results = {"1": {"evidence": [{"pmid": "123", "source_hash": 2}]},
                    "2": {"evidence": [{"pmid": "123", "source_hash": 3}]}}
         add_provenance_annotations(results, serving)
-        self.assertNotIn("provenance_classification", results["1"]["evidence"][0])
+        chosen = results["1"]["evidence"][0]["provenance_classification"]
+        self.assertEqual(chosen["level_1"], "primary_data")
+        self.assertEqual(chosen["reasoning"], self.annotation["reasoning"])
         self.assertIn("provenance_classification", results["2"]["evidence"][0])
+        with sqlite3.connect(candidate) as db:
+            self.assertEqual(json.loads(db.execute("SELECT annotation FROM conflicts")
+                                        .fetchone()[0]), other)
 
     def test_disabled_missing_unvalidated_and_broken_database(self):
         candidate = self.root / "candidate.sqlite"
@@ -223,12 +229,26 @@ class ProvenanceTest(unittest.TestCase):
                            lambda hashes: [(1, 2, "PMID:456")])
         self.assertEqual(report, {"matched_pairs": 0, "unmatched_pairs": 1, "conflicting_pairs": 0})
 
-    def test_identical_labels_from_different_papers_are_not_collapsed(self):
-        _, _, report, _ = self.publish([
+    def test_publications_with_same_hashes_serve_independent_labels(self):
+        candidate = self.root / "candidate.sqlite"
+        serving = self.root / "serving.sqlite"
+        report = build([
             (1, 2, self.annotation),
-            (1, 2, dict(self.annotation, _publication_key="PMID:456"))], [(1, 2)])
-        self.assertEqual(report["conflict_pairs"], 1)
-        self.assertEqual(report["candidate_pairs"], 0)
+            (1, 2, dict(self.annotation, level_1="citation", _publication_key="PMID:456")),
+        ], candidate, "run", "v7")
+        self.assertEqual(report["conflict_pairs"], 0)
+        self.assertEqual(report["candidate_pairs"], 2)
+        prepare_runtime(candidate, serving)
+        results = {1: {"evidence": [{"source_hash": 2, "pmid": paper}
+                                    for paper in ("456", "123", "789")]}}
+        add_provenance_annotations(results, serving)
+        labels = [e.get("provenance_classification", {}).get("level_1")
+                  for e in results[1]["evidence"]]
+        self.assertEqual(labels, ["citation", "primary_data", None])
+        report = reconcile(candidate, self.root / "validated.sqlite", "snapshot",
+                           lambda _: [(1, 2, "PMID:456")])
+        self.assertEqual(report["matched_pairs"], 1)
+        self.assertEqual(report["unmatched_pairs"], 1)
 
     def test_publication_identifiers(self):
         self.assertIsNone(publication_key({"pmid": "123", "text_refs": {"PMID": "456"}}))

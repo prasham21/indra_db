@@ -205,7 +205,7 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(len(yielded), 2)
         self.assertEqual(closed, [True])
 
-    def test_provenance_sqlite_adapter_keeps_conflicts_and_order(self):
+    def test_provenance_sqlite_adapter_yields_chosen_labels_in_order(self):
         from indra_db_service.provenance_build import build
         from indra_db_service.evidence_ranking_build import (
             iter_provenance_sqlite, provenance_sqlite_info)
@@ -213,15 +213,18 @@ class AdapterTest(unittest.TestCase):
             path = Path(tmp) / 'c.sqlite'
             ann = {'level_1': 'citation', '_publication_key': 'PMID:1'}
             build([(5, 9, ann), (5, 9, dict(ann, level_1='background')),
+                   (5, 9, dict(ann, level_1='primary_data', _publication_key='PMID:2')),
                    (-3, 2 ** 62, ann), (7, 1, dict(ann, _publication_key=None))],
                   path, 'unit-run', 'v7')
             self.assertEqual(provenance_sqlite_info(path)['run_id'],
                              'unit-run')
             rows = list(iter_provenance_sqlite(path))
-        self.assertEqual([(r['statement_hash'], r['source_hash'], r['status'])
+        self.assertEqual([(r['statement_hash'], r['source_hash'], r['status'],
+                           r['raw_label'], r['publication_key'])
                           for r in rows],
-                         [(-3, 2 ** 62, 'accepted'), (5, 9, 'conflicting'),
-                          (5, 9, 'conflicting')])
+                         [(-3, 2 ** 62, 'accepted', 'citation', 'PMID:1'),
+                          (5, 9, 'accepted', 'citation', 'PMID:1'),
+                          (5, 9, 'accepted', 'primary_data', 'PMID:2')])
         self.assertTrue(all('_publication_key' not in r['payload']
                             for r in rows))
 
