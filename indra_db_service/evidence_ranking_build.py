@@ -42,7 +42,8 @@ from indra_db.client.readonly.evidence_ranking import (
     CORRECTNESS_STATUS, MATCHING_POLICY_VERSION, POLICY_VERSION,
     PROVENANCE_STATUS, SCHEMA, annotation_metadata, normalize_correctness,
     normalize_provenance, priority_for)
-from indra_db_service.provenance import (connect_readonly, hash_integer,
+from indra_db_service.provenance import (SUPPORTED_SCHEMA_VERSIONS,
+                                         connect_readonly, hash_integer,
                                          publication_key)
 from indra_db_service.provenance_build import (file_digest,
                                                served_publication_evidence)
@@ -96,7 +97,7 @@ def ensure_schema(engine):
 def provenance_sqlite_info(path):
     with closing(connect_readonly(path)) as db:
         metadata = dict(db.execute('SELECT key,value FROM metadata'))
-    if metadata.get('schema_version') != '2':
+    if metadata.get('schema_version') not in SUPPORTED_SCHEMA_VERSIONS:
         raise BuildError('Unsupported provenance SQLite schema')
     if not metadata.get('run_id') or not metadata.get('taxonomy_version'):
         raise BuildError('Provenance SQLite lacks run identity')
@@ -104,14 +105,20 @@ def provenance_sqlite_info(path):
 
 
 def iter_provenance_sqlite(path):
-    """Accepted pairs plus every quarantined conflict variant, in pair order."""
+    """Read chosen labels. Legacy files also carry unresolved conflict variants."""
+    schema_version = provenance_sqlite_info(path)['schema_version']
     with closing(connect_readonly(path)) as db:
-        rows = db.execute("""
+        query = """
             SELECT statement_hash, source_hash, annotation, 0 AS conflict
-            FROM evidence_provenance
-            UNION ALL
-            SELECT statement_hash, source_hash, annotation, 1 FROM conflicts
-            ORDER BY 1, 2, 4, 3""")
+            FROM evidence_provenance"""
+        if schema_version == '2':
+            query += """
+                UNION ALL
+                SELECT statement_hash, source_hash, annotation, 1 FROM conflicts
+                ORDER BY 1, 2, 4, 3"""
+        else:
+            query += ' ORDER BY statement_hash, source_hash, publication_key'
+        rows = db.execute(query)
         for sh, eh, payload, conflict in rows:
             annotation = json.loads(payload)
             if not isinstance(annotation, dict):
@@ -343,16 +350,18 @@ def import_run(engine, run_id, kind, records, source_format, source_path=None,
             r=run_id).scalar()
         if stored != report['batches']:
             raise BuildError('Committed batches do not match the input')
-        # Cross-batch conflict detection: any pair with more than one distinct
-        # payload is quarantined, keeping every variant (no last-write-wins).
+        # Provenance conflicts are paper-specific. Correctness uses the two hashes.
+        publication_group = ', publication_key' if kind == 'provenance' else ''
+        publication_match = ('AND a.publication_key IS NOT DISTINCT FROM d.publication_key'
+                             if kind == 'provenance' else '')
         conflicts = conn.execute(text(f"""
             UPDATE {SCHEMA}.annotation_payload a SET status = 'conflicting'
-            FROM (SELECT statement_hash, source_hash
+            FROM (SELECT statement_hash, source_hash{publication_group}
                   FROM {SCHEMA}.annotation_payload WHERE run_id = :r
-                  GROUP BY statement_hash, source_hash
+                  GROUP BY statement_hash, source_hash{publication_group}
                   HAVING count(*) > 1) d
             WHERE a.run_id = :r AND a.statement_hash = d.statement_hash
-              AND a.source_hash = d.source_hash
+              AND a.source_hash = d.source_hash {publication_match}
               AND a.status <> 'conflicting'"""), r=run_id).rowcount
         report['newly_conflicting_rows'] = conflicts
         summary = conn.execute(text(
@@ -495,17 +504,29 @@ def _status_case(kind):
 
 def _resolution_lateral(kind, run_param, alias):
     # Correctness follows Haohang's statement/source identity contract.
-    # Provenance is paper-specific and additionally requires publication.
+    candidates = f"""SELECT a.* FROM {SCHEMA}.annotation_payload a
+        WHERE a.run_id = :{run_param} AND a.statement_hash = f.mk_hash
+          AND a.source_hash = i.source_hash"""
+    # Prefer the current paper's candidates. Without a match, keep the
+    # candidates for reporting the reason the annotation could not be used.
+    sources = f"({candidates}) a"
+    if kind == 'provenance':
+        sources = """(
+            SELECT a.* FROM candidates a
+            WHERE a.publication_key = i.publication_key
+               OR NOT EXISTS (SELECT 1 FROM candidates
+                              WHERE publication_key = i.publication_key)
+        ) a"""
+    cte = f"WITH candidates AS ({candidates})" if kind == 'provenance' else ''
     publication_match = (' AND min(a.publication_key) = i.publication_key'
                          if kind == 'provenance' else '')
     accepted_id = (f"CASE WHEN count(a.*) = 1 AND bool_and(a.status='accepted')"
                    f"{publication_match}"
                    f" THEN min(a.annotation_id) END")
     return f"""LEFT JOIN LATERAL (
+        {cte}
         SELECT {_status_case(kind)} AS code, {accepted_id} AS annotation_id
-        FROM {SCHEMA}.annotation_payload a
-        WHERE a.run_id = :{run_param} AND a.statement_hash = f.mk_hash
-          AND a.source_hash = i.source_hash) {alias} ON true"""
+        FROM {sources}) {alias} ON true"""
 
 
 def _generation_insert_sql(scope_kind, has_prov, has_corr):
@@ -967,7 +988,8 @@ def main(argv=None):
         meta = provenance_sqlite_info(args.sqlite)
         report = import_run(
             engine, args.run_id or meta['run_id'], 'provenance',
-            iter_provenance_sqlite(args.sqlite), 'provenance-sqlite-v2',
+            iter_provenance_sqlite(args.sqlite),
+            f"provenance-sqlite-v{meta['schema_version']}",
             source_path=os.path.abspath(args.sqlite),
             source_sha256=file_digest(args.sqlite),
             publication_verifiable=True,

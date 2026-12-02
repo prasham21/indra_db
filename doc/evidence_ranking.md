@@ -90,8 +90,10 @@ python -m indra_db_service.evidence_ranking_build --database-url URL status
   is rejected. After all batches a set-based step marks every pair with more
   than one distinct payload `conflicting` (all variants kept, never
   last-write-wins). `--dry-run` validates and counts without writing.
-- Adapters: schema-2 provenance SQLite (candidate, runtime or validated;
-  quarantined conflicts imported as `conflicting`); Haohang's
+- Adapters: provenance SQLite (candidate, runtime or validated). Schema 3
+  keeps the first annotation per statement, source and publication; only
+  chosen labels enter ranking. Schema 2 imports its quarantined entries as
+  `conflicting`. Haohang's
   `llm_evidence_curation` SQLite (textless rule rows skipped; publication
   only from columns present in that file — `publication_key` or
   `pmid`/`pmcid`/`doi` — never from current evidence); labeled JSONL
